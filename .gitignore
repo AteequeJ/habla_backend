@@ -1,0 +1,17 @@
+# Supabase local state
+.branches
+.temp
+
+# Secrets
+functions/.env
+.env
+
+# Jetro / AI-editor tooling (generated locally, contains credentials — never commit)
+.jetro/
+.mcp.json
+.cursor/
+.agents/
+.windsurfrules
+.github/copilot-instructions.md
+AGENT.md
+CLAUDE.md
