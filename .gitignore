@@ -2,9 +2,13 @@
 .branches
 .temp
 
-# Secrets
+# Secrets (keep functions/.env.example tracked)
 functions/.env
 .env
+.env.*
+!.env.example
+*.pem
+*.key
 
 # Jetro / AI-editor tooling (generated locally, contains credentials — never commit)
 .jetro/
@@ -15,3 +19,12 @@ functions/.env
 .github/copilot-instructions.md
 AGENT.md
 CLAUDE.md
+.claude/settings.local.json
+# Jetro workspace folders (not part of the backend)
+/data/
+/projects/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

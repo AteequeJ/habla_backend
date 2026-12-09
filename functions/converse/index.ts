@@ -6,6 +6,10 @@
 //   { "action": "reply", "session_id": "<uuid>", "text": "Hola, quiero tres tacos" }
 //     -> saves the learner's turn, asks the AI for the in-character reply + corrections + word glosses,
 //        taught at the learner's CEFR level
+//   { "action": "open_chat", "character_id": "lucia" }
+//     -> the learner's ongoing chat with a character (created on first open, with an opener)
+//   { "action": "nudge" }
+//     -> on app open: at most one character texts first, starting a new situation
 //   { "action": "lookup", "message_id": "<uuid>", "word": "pongo" }
 //     -> English translation + meaning of one word in one of the user's messages (saved in meta.glosses)
 //
@@ -20,7 +24,9 @@ import { betaJSONSchemaOutputFormat } from "npm:@anthropic-ai/sdk@^1.14.0/helper
 
 const AI_PROVIDER = (Deno.env.get("AI_PROVIDER") ?? "gemini").toLowerCase();
 const ANTHROPIC_MODEL = Deno.env.get("ANTHROPIC_MODEL") ?? "claude-opus-5-5";
-const GEMINI_MODEL = Deno.env.get("GEMINI_MODEL") ?? "gemini-3.5-flash";
+const GEMINI_MODEL = Deno.env.get("GEMINI_MODEL") ?? "gemini-3.1-flash-lite";
+// Short in-character replies need little reasoning; more thinking makes chats feel slow.
+const GEMINI_THINKING = Deno.env.get("GEMINI_THINKING") ?? "minimal";
 const MAX_USER_TEXT = 1000;
 const MAX_HISTORY_MESSAGES = 60;
 const FREE_DAILY_TURNS = Number(Deno.env.get("FREE_DAILY_TURNS") ?? "50");
@@ -210,6 +216,113 @@ const lookupSchema = {
 
 const lookupFormat = betaJSONSchemaOutputFormat(lookupSchema);
 
+// ---------------------------------------------------------------------------
+// Chats (docs/09-chats.md): ongoing texting threads with one character each.
+// ---------------------------------------------------------------------------
+
+const storylineProperty = {
+  type: "string",
+  description:
+    "One English sentence: the situation in play after your message (e.g. 'Lucía is inviting the learner to her play on Saturday'). Same as before if it hasn't changed.",
+} as const;
+
+const chatTurnSchema = {
+  type: "object",
+  properties: {
+    reply: { type: "string", description: "Your next text message, in Spanish, in your own texting style." },
+    translation: turnSchema.properties.translation,
+    corrections: turnSchema.properties.corrections,
+    storyline: storylineProperty,
+  },
+  required: ["reply", "translation", "corrections", "storyline"],
+  additionalProperties: false,
+} as const;
+const chatTurnFormat = betaJSONSchemaOutputFormat(chatTurnSchema);
+
+// A message the character sends unprompted, starting a new situation.
+const openerSchema = {
+  type: "object",
+  properties: {
+    reply: { type: "string", description: "The text message you send, in Spanish, in your own texting style." },
+    translation: turnSchema.properties.translation,
+    storyline: storylineProperty,
+  },
+  required: ["reply", "translation", "storyline"],
+  additionalProperties: false,
+} as const;
+const openerFormat = betaJSONSchemaOutputFormat(openerSchema);
+
+// Chat word glosses are generated right after the reply is sent (writing ~20 dictionary entries
+// inside the reply call made chats 3–5x slower). Taps that beat it fall back to `lookup`.
+const glossesSchema = {
+  type: "object",
+  properties: { glosses: turnSchema.properties.glosses },
+  required: ["glosses"],
+  additionalProperties: false,
+} as const;
+const glossesFormat = betaJSONSchemaOutputFormat(glossesSchema);
+
+const memorySchema = {
+  type: "object",
+  properties: {
+    memory: {
+      type: "string",
+      description:
+        "Updated notes, in English, max ~150 words: facts about the learner (name, life, likes, plans), what you've talked about, promises and open threads. Drop trivia.",
+    },
+  },
+  required: ["memory"],
+  additionalProperties: false,
+} as const;
+const memoryFormat = betaJSONSchemaOutputFormat(memorySchema);
+
+const CHAT_HISTORY_LIMIT = 60; // messages after `memory_upto` sent to the model
+const MEMORY_FOLD_AT = 50;     // fold older messages into memory once this many are unsummarised
+const MEMORY_KEEP_RECENT = 20; // ...keeping this many verbatim
+const NUDGE_QUIET_HOURS = 20;  // a character texts first only after this long without messages
+const NUDGE_GAP_HOURS = 3;     // and at most one character every this many hours
+
+const CHARACTER_COLS =
+  "id, name, region, persona, speaking_style, relationship, backstory, texting_style, timezone";
+const CHAT_COLS =
+  "id, user_id, kind, character_id, cefr_level, storyline, memory, memory_upto, last_message_at, last_message_role, unread_count, last_nudged_at, ended_at";
+
+type Character = {
+  id: string;
+  name: string;
+  region: string;
+  persona: string;
+  speaking_style: string;
+  relationship: string | null;
+  backstory: string | null;
+  texting_style: string | null;
+  timezone: string;
+};
+
+type Chat = {
+  id: string;
+  user_id: string;
+  kind: string;
+  character_id: string | null;
+  cefr_level: string | null;
+  storyline: string | null;
+  memory: string | null;
+  memory_upto: string | null;
+  last_message_at: string | null;
+  last_message_role: string | null;
+  unread_count: number;
+  last_nudged_at: string | null;
+  ended_at: string | null;
+};
+
+// Supabase Edge Runtime: lets background work (memory folding) finish after the response is sent.
+declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
+function inBackground(p: Promise<unknown>) {
+  const safe = p.catch((e) => console.error("background task failed:", e));
+  if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(safe);
+  else return safe;
+}
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -257,6 +370,10 @@ Deno.serve(async (req) => {
         return json(
           await lookup(db, userId, String(body.message_id ?? ""), String(body.word ?? "")),
         );
+      case "open_chat":
+        return json(await openChat(db, userId, String(body.character_id ?? "")));
+      case "nudge":
+        return json(await nudge(db, userId));
       default:
         throw new HttpError(400, "Unknown action");
     }
@@ -326,31 +443,20 @@ async function reply(db: SupabaseClient, userId: string, sessionId: string, rawT
 
   const { data: session } = await db
     .from("sessions")
-    .select("id, user_id, scenario_id, ended_at, cefr_level")
+    .select(`${CHAT_COLS}, scenario_id`)
     .eq("id", sessionId)
     .maybeSingle();
   if (!session || session.user_id !== userId) throw new HttpError(404, "Session not found");
   if (session.ended_at) throw new HttpError(409, "This conversation has ended");
 
-  const [{ data: profile }, { data: usage }, { data: weak }] = await Promise.all([
-    db.from("profiles").select("cefr_level, plan, display_name").eq("user_id", userId).single(),
-    db
-      .from("usage")
-      .select("chat_turns")
-      .eq("user_id", userId)
-      .eq("day", new Date().toISOString().slice(0, 10))
-      .maybeSingle(),
-    db
-      .from("error_profile")
-      .select("category")
-      .eq("user_id", userId)
-      .neq("category", "other")
-      .order("count", { ascending: false })
-      .limit(3),
-  ]);
-  if (profile?.plan !== "pro" && (usage?.chat_turns ?? 0) >= FREE_DAILY_TURNS) {
+  const learner = await loadLearner(db, userId);
+  if (learner.overQuota) {
     throw new HttpError(429, "You've reached today's free conversation limit. Come back tomorrow!");
   }
+
+  if (session.kind === "chat") return chatReply(db, userId, session as Chat, text, learner);
+
+  const { profile, weakSpots } = learner;
 
   const { data: scenario } = await db
     .from("scenarios")
@@ -370,7 +476,6 @@ async function reply(db: SupabaseClient, userId: string, sessionId: string, rawT
 
   // Level taught at: the session's snapshot, else the profile's, else the scene's easiest.
   const level: Cefr = [session.cefr_level, profile?.cefr_level, scenario.cefr_min].find(isCefr) ?? "A1";
-  const weakSpots = (weak ?? []).map((r) => ERROR_LABELS[r.category] ?? r.category);
 
   const turn = await askTurn(
     buildSystemPrompt(scenario, level, weakSpots, profile?.display_name),
@@ -418,6 +523,376 @@ async function reply(db: SupabaseClient, userId: string, sessionId: string, rawT
 }
 
 // ---------------------------------------------------------------------------
+// Chats
+// ---------------------------------------------------------------------------
+
+type Learner = {
+  profile: { cefr_level: string | null; plan: string; display_name: string | null } | null;
+  weakSpots: string[];
+  overQuota: boolean;
+};
+
+async function loadLearner(db: SupabaseClient, userId: string): Promise<Learner> {
+  const [{ data: profile }, { data: usage }, { data: weak }] = await Promise.all([
+    db.from("profiles").select("cefr_level, plan, display_name").eq("user_id", userId).single(),
+    db
+      .from("usage")
+      .select("chat_turns")
+      .eq("user_id", userId)
+      .eq("day", new Date().toISOString().slice(0, 10))
+      .maybeSingle(),
+    db
+      .from("error_profile")
+      .select("category")
+      .eq("user_id", userId)
+      .neq("category", "other")
+      .order("count", { ascending: false })
+      .limit(3),
+  ]);
+  return {
+    profile,
+    weakSpots: (weak ?? []).map((r) => ERROR_LABELS[r.category] ?? r.category),
+    overQuota: profile?.plan !== "pro" && (usage?.chat_turns ?? 0) >= FREE_DAILY_TURNS,
+  };
+}
+
+// Chats are ongoing, so they follow the learner's current level rather than a snapshot.
+const chatLevel = (learner: Learner): Cefr =>
+  [learner.profile?.cefr_level].find(isCefr) ?? "A1";
+
+async function loadCharacter(db: SupabaseClient, characterId: string): Promise<Character> {
+  const { data } = await db
+    .from("characters")
+    .select(CHARACTER_COLS)
+    .eq("id", characterId)
+    .eq("is_contact", true)
+    .maybeSingle();
+  if (!data) throw new HttpError(404, "Contact not found");
+  return data as Character;
+}
+
+async function getOrCreateChat(db: SupabaseClient, userId: string, characterId: string): Promise<Chat> {
+  const find = () =>
+    db
+      .from("sessions")
+      .select(CHAT_COLS)
+      .eq("user_id", userId)
+      .eq("character_id", characterId)
+      .eq("kind", "chat")
+      .maybeSingle();
+  const { data: existing } = await find();
+  if (existing) return existing as Chat;
+
+  const { data: created, error } = await db
+    .from("sessions")
+    .insert({ user_id: userId, character_id: characterId, kind: "chat" })
+    .select(CHAT_COLS)
+    .single();
+  if (!error) return created as Chat;
+  if (error.code === "23505") { // created concurrently (e.g. nudge + open at once)
+    const { data: again } = await find();
+    if (again) return again as Chat;
+  }
+  throw error;
+}
+
+/** Messages not yet folded into memory, oldest first (at most CHAT_HISTORY_LIMIT, newest kept). */
+async function chatHistory(db: SupabaseClient, chat: Chat) {
+  let q = db
+    .from("messages")
+    .select("id, role, text, meta, created_at")
+    .eq("session_id", chat.id)
+    .order("created_at", { ascending: false })
+    // Same-timestamp pairs: enum order is user < assistant, so descending puts the reply first,
+    // and after reversing, the learner's message comes before the character's reply.
+    .order("role", { ascending: false })
+    .limit(CHAT_HISTORY_LIMIT);
+  if (chat.memory_upto) q = q.gt("created_at", chat.memory_upto);
+  const { data } = await q;
+  return (data ?? []).reverse();
+}
+
+async function openChat(db: SupabaseClient, userId: string, characterId: string) {
+  const character = await loadCharacter(db, characterId);
+  const chat = await getOrCreateChat(db, userId, characterId);
+  if (chat.unread_count) {
+    await db.from("sessions").update({ unread_count: 0 }).eq("id", chat.id);
+  }
+
+  let messages = await chatHistory(db, chat);
+  if (messages.length === 0) {
+    // First time: the character says hi and starts something. Over quota → empty chat, learner starts.
+    const opener = await sendOpener(db, userId, chat, character, { markUnread: false });
+    if (opener) messages = [opener];
+  }
+  return { session_id: chat.id, messages };
+}
+
+/**
+ * Called when the app opens: at most one character texts first, starting a new situation.
+ * Never double-texts an unanswered opener, and only after a quiet spell.
+ */
+async function nudge(db: SupabaseClient, userId: string) {
+  const now = Date.now();
+  const hours = (iso: string | null) => (iso ? (now - Date.parse(iso)) / 3_600_000 : Infinity);
+
+  const [{ data: chats }, { data: contacts }] = await Promise.all([
+    db.from("sessions").select(CHAT_COLS).eq("user_id", userId).eq("kind", "chat"),
+    db.from("characters").select("id").eq("is_contact", true),
+  ]);
+  const threads = (chats ?? []) as Chat[];
+  if (threads.some((c) => hours(c.last_nudged_at) < NUDGE_GAP_HOURS)) return { nudged: null };
+
+  const candidates = (contacts ?? []).filter(({ id }) => {
+    const chat = threads.find((c) => c.character_id === id);
+    if (!chat?.last_message_at) return true; // never talked: say hi
+    const openerUnanswered = chat.last_nudged_at && Date.parse(chat.last_nudged_at) >= Date.parse(chat.last_message_at);
+    return !openerUnanswered && hours(chat.last_message_at) >= NUDGE_QUIET_HOURS;
+  });
+  if (candidates.length === 0) return { nudged: null };
+
+  const pick = candidates[Math.floor(Math.random() * candidates.length)];
+  const character = await loadCharacter(db, pick.id);
+  const chat = threads.find((c) => c.character_id === pick.id) ?? await getOrCreateChat(db, userId, pick.id);
+  const sent = await sendOpener(db, userId, chat, character, { markUnread: true });
+  return { nudged: sent ? pick.id : null };
+}
+
+/** The character texts first, starting a new situation. Returns the saved message, or null if over quota. */
+async function sendOpener(
+  db: SupabaseClient,
+  userId: string,
+  chat: Chat,
+  character: Character,
+  { markUnread }: { markUnread: boolean },
+) {
+  const learner = await loadLearner(db, userId);
+  if (learner.overQuota) return null;
+  const level = chatLevel(learner);
+
+  const recent = (await chatHistory(db, chat)).slice(-12);
+  const transcript = recent.length
+    ? recent.map((m) => `${m.role === "user" ? "Learner" : character.name}: ${m.text}`).join("\n")
+    : "(no messages yet — this is the first time you text the learner; introduce yourself naturally, as who you are to them)";
+  const since = chat.last_message_at
+    ? `The last message was ${Math.round((Date.now() - Date.parse(chat.last_message_at)) / 3_600_000)} hours ago.`
+    : "";
+
+  const raw = await askAI(
+    buildChatPrompt(character, level, learner.weakSpots, learner.profile?.display_name, chat),
+    [{
+      role: "user",
+      text: `(Stage direction, not from the learner.) ${since}\nRecent messages:\n${transcript}\n\n` +
+        "Now you text the learner first: start a NEW small situation from your life that invites a reply — " +
+        "an invitation, a problem, some news, a plan, or asking their opinion or help. Don't repeat an earlier situation. " +
+        "One message, like a real text. Set `storyline` to describe the new situation.",
+    }],
+    openerSchema,
+    openerFormat,
+  );
+  const turn = normalizeTurn(raw);
+
+  const { data: saved, error } = await db
+    .from("messages")
+    .insert({
+      session_id: chat.id,
+      user_id: userId,
+      role: "assistant",
+      text: turn.reply,
+      meta: { translation: turn.translation },
+    })
+    .select("id, role, text, meta, created_at")
+    .single();
+  if (error) throw error;
+  inBackground(glossMessage(db, saved.id, turn.reply, level));
+
+  await Promise.all([
+    db.from("sessions").update({
+      storyline: turn.storyline ?? chat.storyline,
+      last_message_at: saved.created_at,
+      last_message_preview: turn.reply.slice(0, 140),
+      last_message_role: "assistant",
+      last_nudged_at: saved.created_at,
+      unread_count: markUnread ? (chat.unread_count ?? 0) + 1 : 0,
+    }).eq("id", chat.id),
+    db.rpc("increment_usage", { p_user: userId, p_turns: 1 }),
+  ]);
+  return saved;
+}
+
+async function chatReply(db: SupabaseClient, userId: string, chat: Chat, text: string, learner: Learner) {
+  const character = await loadCharacter(db, chat.character_id ?? "");
+  const level = chatLevel(learner);
+  const history = (await chatHistory(db, chat)).map((m) => ({ role: m.role, text: m.text }));
+
+  const turn = await askTurn(
+    buildChatPrompt(character, level, learner.weakSpots, learner.profile?.display_name, chat),
+    history,
+    text,
+    chatTurnSchema,
+    chatTurnFormat,
+    "(Stage direction: the chat continues; older messages are summarised in your notes.)",
+  );
+  turn.corrections = turn.corrections.slice(0, LEVEL_RULES[level].maxCorrections);
+
+  const { data: saved, error } = await db
+    .from("messages")
+    .insert([
+      { session_id: chat.id, user_id: userId, role: "user", text, meta: { corrections: turn.corrections } },
+      {
+        session_id: chat.id,
+        user_id: userId,
+        role: "assistant",
+        text: turn.reply,
+        meta: { translation: turn.translation },
+      },
+    ])
+    .select("id, role, text, meta, created_at");
+  if (error) throw error;
+  saved.sort((a, b) => (a.role === "user" ? -1 : 1) - (b.role === "user" ? -1 : 1));
+  const last = saved[saved.length - 1];
+  inBackground(glossMessage(db, last.id, turn.reply, level));
+
+  await Promise.all([
+    recordErrors(db, userId, chat.id, turn.corrections),
+    db.rpc("increment_usage", { p_user: userId, p_turns: 1 }),
+    db.from("sessions").update({
+      storyline: turn.storyline ?? chat.storyline,
+      last_message_at: last.created_at,
+      last_message_preview: turn.reply.slice(0, 140),
+      last_message_role: "assistant",
+      unread_count: 0,
+    }).eq("id", chat.id),
+  ]);
+  inBackground(foldMemory(db, chat.id, character.name));
+
+  return { messages: saved, corrections: turn.corrections, goal_achieved: false };
+}
+
+/**
+ * Dictionary entries for every word of a character's message, saved in its meta.glosses.
+ * Merges with entries a `lookup` may have added meanwhile (those win: they were asked for).
+ */
+async function glossMessage(db: SupabaseClient, messageId: string, text: string, level: Cefr) {
+  const raw = await askAI(
+    `You are a concise Spanish–English dictionary for a ${level} learner. For every distinct word in the message ` +
+      "(skip punctuation, numbers and names), give its entry as used in THIS message. Keep `meaning` to one short, " +
+      "plain-English sentence; for verbs give the infinitive, tense and person; for slang, texting abbreviations or idioms explain what they mean.",
+    [{ role: "user", text: `Message: ${text}` }],
+    glossesSchema,
+    glossesFormat,
+  );
+  // deno-lint-ignore no-explicit-any
+  const generated = normalizeGlosses((raw as any)?.glosses);
+
+  const { data: msg } = await db.from("messages").select("meta").eq("id", messageId).single();
+  const meta = (msg?.meta ?? {}) as { glosses?: unknown };
+  const looked = normalizeGlosses(meta.glosses);
+  const forms = new Set(looked.map((g) => g.form));
+  await db
+    .from("messages")
+    .update({ meta: { ...meta, glosses: [...looked, ...generated.filter((g) => !forms.has(g.form))] } })
+    .eq("id", messageId);
+}
+
+/** Keeps long chats fast: folds older messages into the character's notes, keeping recent ones verbatim. */
+async function foldMemory(db: SupabaseClient, chatId: string, characterName: string) {
+  const { data: chat } = await db.from("sessions").select("memory, memory_upto").eq("id", chatId).single();
+  if (!chat) return;
+  let q = db
+    .from("messages")
+    .select("role, text, created_at")
+    .eq("session_id", chatId)
+    .order("created_at", { ascending: true })
+    .order("role", { ascending: true }); // user before assistant within a pair (enum order)
+  if (chat.memory_upto) q = q.gt("created_at", chat.memory_upto);
+  const { data: msgs } = await q;
+  if (!msgs || msgs.length < MEMORY_FOLD_AT) return;
+
+  // Fold everything but the most recent messages, never splitting a same-timestamp pair.
+  let cut = msgs.length - MEMORY_KEEP_RECENT;
+  while (cut < msgs.length && msgs[cut].created_at === msgs[cut - 1].created_at) cut++;
+  const fold = msgs.slice(0, cut);
+
+  const transcript = fold.map((m) => `${m.role === "user" ? "Learner" : characterName}: ${m.text}`).join("\n");
+  const raw = await askAI(
+    `You keep ${characterName}'s private notes about an ongoing text chat with a Spanish learner, so ${characterName} can remember it later.`,
+    [{ role: "user", text: `Current notes:\n${chat.memory || "(none)"}\n\nNew messages to fold in:\n${transcript}` }],
+    memorySchema,
+    memoryFormat,
+  );
+  // deno-lint-ignore no-explicit-any
+  const memory = (raw as any)?.memory;
+  if (typeof memory !== "string" || !memory.trim()) return;
+  await db
+    .from("sessions")
+    .update({ memory: memory.trim(), memory_upto: fold[fold.length - 1].created_at })
+    .eq("id", chatId);
+}
+
+function localTime(timezone: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date());
+  } catch {
+    return "unknown";
+  }
+}
+
+function buildChatPrompt(
+  c: Character,
+  level: Cefr,
+  weakSpots: string[],
+  learnerName: string | null | undefined,
+  chat: Pick<Chat, "storyline" | "memory">,
+): string {
+  const rules = LEVEL_RULES[level];
+  const casualOk = levelIndex(level) >= levelIndex("B1");
+  return `You are ${c.name}, texting with someone in a messaging app. You are a real person with your own life — not a teacher, tutor or assistant. Never say you are an AI. The other person is learning Spanish; you know that and you're happy to chat with them in Spanish.
+
+## Who you are
+${c.persona}
+Your life: ${c.backstory ?? ""}
+Who you are to them: ${c.relationship ?? "a friend"}
+Region: ${c.region}. Speaking style: ${c.speaking_style}
+How you text: ${c.texting_style ?? "naturally"}
+${casualOk ? "" : "Because they are a beginner, write clearly: no abbreviations or heavy slang, keep punctuation, keep your personality.\n"}It is now ${localTime(c.timezone)} where you live — let that shape what you're doing and saying.
+
+## Your notes about this chat
+${chat.memory || "Nothing yet — you're just getting to know each other."}
+${chat.storyline ? `Situation currently in play: ${chat.storyline}` : "No situation in play yet."}
+
+## Them
+${learnerName ? `Name: ${learnerName}. ` : ""}CEFR level: ${level}. At this level they can ${rules.canDo}
+${weakSpots.length ? `Their most frequent mistakes: ${weakSpots.join(", ")}. Without ever lecturing, write messages that give them natural chances to practise these.` : ""}
+
+## Your Spanish (match their level — this matters more than anything else)
+${rules.language}
+These are text messages: write what one person sends in one go — usually 1–3 short sentences. No lists or headings.
+
+## English
+${rules.english}
+
+## Corrections
+${rules.corrections}
+Never correct them inside \`reply\` — you're their friend, not their teacher. Put corrections in \`corrections\`, only for real mistakes in their latest message. Ignore capitalization and missing ¿¡. Explanations in simple English suited to ${level}.
+
+## How to chat
+- React to what they said like a friend would, share something of your own, and usually end with something easy to answer.
+- Keep situations from your life going — invitations, problems, news, plans, asking for their opinion or help. When one wraps up, let the chat breathe; you'll start another later.
+- Be curious about their life and remember what they tell you.
+- If they write in English, reply in Spanish (simply) and keep going.
+- Set \`storyline\` to one English sentence describing the situation in play after your message.`;
+}
+
+// ---------------------------------------------------------------------------
 
 type Gloss = {
   form: string;
@@ -433,6 +908,7 @@ type Turn = {
   corrections: { original: string; corrected: string; explanation: string; category: string }[];
   goal_achieved: boolean;
   glosses: Gloss[];
+  storyline?: string; // chats only
 };
 
 type History = { role: "user" | "assistant"; text: string }[];
@@ -441,13 +917,17 @@ type History = { role: "user" | "assistant"; text: string }[];
 // so a short stage direction stands in for that first user turn.
 const SCENE_START = "(The learner approaches you. Start the scene.)";
 
-async function askTurn(system: string, history: History, userText: string): Promise<Turn> {
-  const raw = await askAI(
-    system,
-    [{ role: "user", text: SCENE_START }, ...history, { role: "user", text: userText }],
-    turnSchema,
-    turnFormat,
-  );
+async function askTurn(
+  system: string,
+  history: History,
+  userText: string,
+  schema: Record<string, unknown> = turnSchema,
+  format: ReturnType<typeof betaJSONSchemaOutputFormat> = turnFormat,
+  opening = SCENE_START,
+): Promise<Turn> {
+  // Conversations must open with a user turn; add a stage direction when history starts with the character.
+  const lead: History = history[0]?.role === "user" ? [] : [{ role: "user", text: opening }];
+  const raw = await askAI(system, [...lead, ...history, { role: "user", text: userText }], schema, format);
   return normalizeTurn(raw);
 }
 
@@ -543,7 +1023,7 @@ async function askGemini(
           responseJsonSchema: schema,
           maxOutputTokens: 4000,
           // A short in-character reply needs little reasoning; default thinking makes turns slow.
-          thinkingConfig: { thinkingLevel: "low" },
+          thinkingConfig: { thinkingLevel: GEMINI_THINKING },
         },
       }),
     },
@@ -599,6 +1079,7 @@ function normalizeTurn(t: any): Turn {
       })),
     goal_achieved: t.goal_achieved === true,
     glosses: normalizeGlosses(t.glosses),
+    storyline: typeof t.storyline === "string" && t.storyline.trim() ? t.storyline.trim() : undefined,
   };
 }
 
