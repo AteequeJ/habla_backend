@@ -510,7 +510,7 @@ async function reply(db: SupabaseClient, userId: string, sessionId: string, rawT
   saved.sort((a, b) => (a.role === "user" ? -1 : 1) - (b.role === "user" ? -1 : 1));
 
   await Promise.all([
-    recordErrors(db, userId, sessionId, turn.corrections),
+    recordErrors(db, userId, sessionId, turn.corrections, text),
     db.rpc("increment_usage", { p_user: userId, p_turns: 1 }),
     turn.goal_achieved ? completeSession(db, userId, sessionId, session.scenario_id) : null,
   ]);
@@ -754,7 +754,7 @@ async function chatReply(db: SupabaseClient, userId: string, chat: Chat, text: s
   inBackground(glossMessage(db, last.id, turn.reply, level));
 
   await Promise.all([
-    recordErrors(db, userId, chat.id, turn.corrections),
+    recordErrors(db, userId, chat.id, turn.corrections, text),
     db.rpc("increment_usage", { p_user: userId, p_turns: 1 }),
     db.from("sessions").update({
       storyline: turn.storyline ?? chat.storyline,
@@ -1219,10 +1219,29 @@ async function recordErrors(
   userId: string,
   sessionId: string,
   corrections: Turn["corrections"],
+  learnerText: string,
 ) {
   if (corrections.length === 0) return;
   await db.from("error_events").insert(
     corrections.map((c) => ({ user_id: userId, session_id: sessionId, ...c })),
+  );
+
+  // Every correction becomes a flashcard (docs/10-flashcards.md): front = what they wrote,
+  // back = the fix. A phrase they already have a card for is left alone.
+  await db.from("flashcards").upsert(
+    corrections
+      .filter((c) => c.original.trim() && c.original.trim() !== c.corrected.trim())
+      .map((c) => ({
+        user_id: userId,
+        front: c.original.trim(),
+        back: c.corrected.trim(),
+        note: c.explanation,
+        context_sentence: learnerText,
+        error_category: c.category,
+        source_session_id: sessionId,
+        source: "error",
+      })),
+    { onConflict: "user_id,front", ignoreDuplicates: true },
   );
 
   const counts = new Map<string, number>();
